@@ -1,0 +1,10 @@
+# The native diffusion pipeline used for inference.
+_target_: verl_omni.workers.config.diffusion.DiffusionModelConfig
+path: ???
+algorithm: inference
+attn_backend: native
+load_tokenizer: false
+
+# Composite policy selection shared with the AR-only diffusion trainer.
+train_ar: true
+freeze_diffusion: true

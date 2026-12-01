@@ -345,6 +345,7 @@ class vLLMOmniHttpServer(vLLMHttpServer):
         engine_client = AsyncOmni(**engine_args)
         app = build_app(args)
         await omni_init_app_state(engine_client, app.state, args)
+        self._serving_state = app.state
 
         # Deploy config YAML is consumed by AsyncOmni above; clean up the temp dir.
         if getattr(self, "_temp_deploy_ctx", None) is not None:
@@ -356,6 +357,17 @@ class vLLMOmniHttpServer(vLLMHttpServer):
             # attach engine-level monkey patches
             await self.collective_rpc(method="monkey_patch_model")
         self._server_port, self._server_task = await run_uvicorn(app, args, self._server_address)
+
+    async def generate_video_bytes(self, prompt: str, sampling_params: dict, request_id: str) -> bytes:
+        """Render text using the native video serving pipeline on this replica."""
+        from vllm_omni.entrypoints.openai.protocol.videos import VideoGenerationRequest
+
+        unknown = sampling_params.keys() - VideoGenerationRequest.model_fields.keys()
+        if unknown:
+            raise ValueError(f"Unknown video generation parameters: {sorted(unknown)}")
+        request = VideoGenerationRequest(prompt=prompt, **sampling_params)
+        video, *_ = await self._serving_state.openai_serving_video.generate_video_bytes(request, request_id)
+        return video
 
     async def run_headless(self, args: argparse.Namespace):
         """Run headless server in a separate thread."""

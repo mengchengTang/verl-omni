@@ -23,6 +23,7 @@
 
 from __future__ import annotations
 
+import copy
 import inspect
 import os
 import socket
@@ -351,8 +352,32 @@ def uses_v1_trainer(config) -> bool:
     return not (sample_source == "offline" and trainer_type == "direct_preference")
 
 
-def run_omni(config, task_runner_class=None) -> None:
+def _validate_run_config(config):
+    OmegaConf.resolve(config)
+    validate_omni_config(config)
+    if uses_v1_trainer(config):
+        from verl.trainer.ppo.utils import need_critic, need_reference_policy
+        from verl.utils.config import validate_config
+
+        validate_config(
+            config=config,
+            use_reference_policy=need_reference_policy(config),
+            use_critic=need_critic(config),
+        )
+    OmegaConf.resolve(config)
+
+
+def run_omni(config, task_runner_class=None, *, validate=False) -> None:
     """Initialize Ray and run distributed Omni training."""
+    if config.actor_rollout_ref.get("ar_model") is not None:
+        from verl_omni.trainer.omni.prompt_enhancer import configure_prompt_enhancer
+        from verl_omni.trainer.omni.prompt_enhancer_runner import PromptEnhancerTaskRunner
+
+        config = copy.deepcopy(config)
+        configure_prompt_enhancer(config)
+        task_runner_class = task_runner_class or PromptEnhancerTaskRunner
+    if validate:
+        _validate_run_config(config)
     config = normalize_reward_config(config)
     warn_deprecated_reward_config(config)
     enable_rl_insight(config)
@@ -375,19 +400,7 @@ def run_omni(config, task_runner_class=None) -> None:
 def main(config):
     """Omni model training entrypoint."""
     auto_set_device(config)
-    OmegaConf.resolve(config)
-    validate_omni_config(config)
-    if uses_v1_trainer(config):
-        from verl.trainer.ppo.utils import need_critic, need_reference_policy
-        from verl.utils.config import validate_config
-
-        validate_config(
-            config=config,
-            use_reference_policy=need_reference_policy(config),
-            use_critic=need_critic(config),
-        )
-    OmegaConf.resolve(config)
-    run_omni(config)
+    run_omni(config, validate=True)
 
 
 if __name__ == "__main__":
