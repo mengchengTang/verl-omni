@@ -391,10 +391,13 @@ class vLLMOmniColocateWorkerExtension(CustomPipelineWorkerExtension):
                 else:
                     raise RuntimeError("Diffusion pipeline worker has no load_weights-capable pipeline")
 
-                def dense_on_bucket(weights):
-                    load_fn(weights)
-
-                receiver.receive_weights(on_bucket_received=_route_bucket)
+                pipeline_args = getattr(getattr(pipeline, "od_config", None), "custom_pipeline_args", None) or {}
+                if pipeline_args.get("trainer_quantization"):
+                    with pipeline.trainer_weight_refit() as dense_on_bucket:
+                        receiver.receive_weights(on_bucket_received=_route_bucket)
+                else:
+                    dense_on_bucket = load_fn
+                    receiver.receive_weights(on_bucket_received=_route_bucket)
                 if misroute is not None:
                     raise misroute
                 if delta_ctx["delta"]:

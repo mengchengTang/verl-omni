@@ -1,0 +1,88 @@
+diff --git a/tests/diffusion/model_loader/test_diffusers_loader.py b/tests/diffusion/model_loader/test_diffusers_loader.py
+index dd9f5d0..0933241 100644
+--- a/tests/diffusion/model_loader/test_diffusers_loader.py
++++ b/tests/diffusion/model_loader/test_diffusers_loader.py
+@@ -34,6 +34,7 @@ from vllm_omni.diffusion.models.helios import HeliosPipeline
+ from vllm_omni.diffusion.models.host_weight_contract import FinalLayoutModelContract
+ from vllm_omni.diffusion.registry import initialize_model
+ from vllm_omni.quantization.component_config import ComponentQuantizationConfig
++from vllm_omni.quantization.int8_config import LazyWeightMixin
+ from vllm_omni.transformers_utils.repo_utils import hf_api
+
+ pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
+@@ -41,6 +42,38 @@ pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
+ model_path = "hf-internal-testing/tiny-helios-modular-pipe"
+
+
++def test_custom_pipeline_preserves_lazy_checkpoint_loader(mock_tp_group):
++    class TestMethod(LazyWeightMixin):
++        def process_weights_after_loading(self, layer):
++            assert layer.weight.device.type == "cpu"
++
++    layer = nn.Module()
++    layer.quant_method = TestMethod()
++    layer.quant_method.create_weights(
++        layer, 4, [2], 4, 2, torch.bfloat16, weight_loader=lambda weight, value: weight.data.copy_(value)
++    )
++    pipeline = nn.Sequential(layer, nn.Linear(2, 2))
++    pipeline.register_buffer("sentinel", torch.tensor(3))
++    placeholder = layer.weight
++    with pytest.raises(NotImplementedError, match="meta tensor"):
++        pipeline.to("cpu")
++
++    loader_module._move_custom_pipeline_to_device(pipeline, torch.device("cpu"))
++
++    assert layer.weight is placeholder
++    assert layer.weight.is_meta
++    assert pipeline.sentinel.item() == 3
++    expected = torch.arange(8).view(2, 4).to(torch.bfloat16)
++    layer.weight.weight_loader(layer.weight, expected)
++    assert layer._already_called_process_weights_after_loading
++    torch.testing.assert_close(layer.weight, expected)
++
++
++def test_custom_pipeline_reports_unowned_meta_weight():
++    with pytest.raises(NotImplementedError, match="meta tensor"):
++        loader_module._move_custom_pipeline_to_device(nn.Linear(2, 2, device="meta"), torch.device("cpu"))
++
++
+ @pytest.fixture(scope="module")
+ def prefetch_helios_model():
+     """Downloads the tiny helios model prior to running a test."""
+diff --git a/vllm_omni/diffusion/model_loader/diffusers_loader.py b/vllm_omni/diffusion/model_loader/diffusers_loader.py
+index 15cd5bf..f3f8d29 100644
+--- a/vllm_omni/diffusion/model_loader/diffusers_loader.py
++++ b/vllm_omni/diffusion/model_loader/diffusers_loader.py
+@@ -187,6 +187,23 @@ class _PreShardedHSDPLoadPlan:
+     binding_names: frozenset[str]
+
+
++def _move_custom_pipeline_to_device(model: nn.Module, target_device: torch.device) -> None:
++    """Place initialized tensors while preserving INT8 weights awaiting checkpoint loading."""
++    from vllm_omni.quantization.int8_config import LazyWeightMixin
++
++    deferred = set()
++    for layer in model.modules():
++        method = getattr(layer, "quant_method", None)
++        if isinstance(method, LazyWeightMixin) and layer.weight.is_meta:
++            with target_device:
++                layer._load_device = method._lazy_load_device()
++            deferred.add(id(layer.weight))
++    if deferred:
++        model._apply(lambda tensor: tensor if id(tensor) in deferred else tensor.to(target_device))
++    else:
++        model.to(target_device)
++
++
+ class DiffusersPipelineLoader(HWRLoaderMixin):
+     """Model loader that can load diffusers pipeline components from disk."""
+
+@@ -1354,7 +1371,7 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
+             # apply_hsdp_to_model shards GPU-resident params equally well.
+             hsdp_defer_to_cpu = is_hsdp and self.quant_config is None
+             if not hsdp_defer_to_cpu and target_device.type != "cpu":
+-                model.to(target_device)
++                _move_custom_pipeline_to_device(model, target_device)
+         else:
+             hsdp_defer_to_cpu = is_hsdp and self.quant_config is None
+             device_ctx = contextlib.nullcontext() if hsdp_defer_to_cpu else target_device

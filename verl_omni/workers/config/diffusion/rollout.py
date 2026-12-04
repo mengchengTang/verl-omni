@@ -24,6 +24,7 @@ from verl.workers.config.rollout import (
     CheckpointEngineConfig,
     MultiTurnConfig,
     PrometheusConfig,
+    RolloutQuantizationConfig,
 )
 
 __all__ = [
@@ -228,7 +229,7 @@ class DiffusionRolloutConfig(BaseConfig):
 
     skip_tokenizer_init: bool = True
 
-    quantization: Optional[str] = None
+    quantization: Optional[RolloutQuantizationConfig] = field(default_factory=RolloutQuantizationConfig)
 
     enable_rollout_routing_replay: bool = False
 

@@ -151,6 +151,76 @@ def test_full_sync_matches_native_parameter_values_across_buckets(pipelines, buc
             torch.testing.assert_close(weights[name], original)
 
 
+def test_serialized_weight_and_scale_refits_use_native_tp_loaders(pipelines, monkeypatch):
+    from vllm_omni.quantization.int8_config import DiffusionInt8Config, NPUInt8LinearMethod
+
+    from verl_omni.pipelines.minimax_h3_flow_grpo.vllm_omni_rollout_adapter import (
+        MiniMaxH3PipelineWithLogProb,
+        _H3BlockProjections,
+    )
+
+    _, pipeline, size, rank = pipelines
+    pipeline.quantized_rollout_weights = MiniMaxH3PipelineWithLogProb.quantized_rollout_weights
+    pipeline.od_config = SimpleNamespace(custom_pipeline_args={"trainer_quantization": "INT8"})
+    offline = DiffusionInt8Config(is_checkpoint_int8_serialized=True)
+    monkeypatch.setattr(offline, "get_quant_method", lambda *_: NPUInt8LinearMethod(offline))
+    config = _H3BlockProjections({}, default_config=offline)
+    block = pipeline.transformer.blocks[0]
+    block.attn.qkv_proj = linear.QKVParallelLinear(
+        6, 2, 4, bias=False, quant_config=config, prefix="blocks.0.attn.qkv_proj"
+    )
+    block.mlp.fc1 = linear.MergedColumnParallelLinear(
+        6, [8, 8], bias=False, quant_config=config, prefix="blocks.0.mlp.fc1"
+    )
+    block.attn.out_proj = linear.RowParallelLinear(
+        8, 6, bias=False, quant_config=config, prefix="blocks.0.attn.out_proj"
+    )
+    block.mlp.fc2 = linear.RowParallelLinear(8, 6, bias=False, quant_config=config, prefix="blocks.0.mlp.fc2")
+    layers = (block.attn.qkv_proj, block.mlp.fc1, block.attn.out_proj, block.mlp.fc2)
+    for layer in layers:
+        layer.quant_method.process_weights_after_loading(layer)
+    ptrs = [(layer.weight.data_ptr(), layer.weight_scale.data_ptr()) for layer in layers]
+    for offset in (0, 17):
+        weights = {name.replace(".base_layer", ""): t for name, t in _full_weights(offset).items()}
+        prefix = "transformer.transformer_blocks.0."
+        for n in ("attn.to_out.0", "ff.net.2"):
+            weights[prefix + n + ".weight"] = torch.arange(48).reshape(6, 8) + offset
+        for name, matrix in list(weights.items()):
+            if pipeline.quantized_rollout_weights.fullmatch(name):
+                weights[name] = (matrix % 127).to(torch.int8)
+                weights[name.removesuffix(".weight") + ".weight_scale"] = matrix[:, :1].float() + 0.125
+        with pipeline.trainer_weight_refit() as receive:
+            for entry in weights.items():
+                receive(iter([entry]))
+
+        for field in ("weight", "weight_scale"):
+            qkv = torch.cat([weights[f"{prefix}attn.to_{part}.{field}"].chunk(size)[rank] for part in ("q", "k", "v")])
+            up, gate = weights[f"{prefix}ff.net.0.proj.{field}"].chunk(2)
+            fc1 = torch.cat((gate.chunk(size)[rank], up.chunk(size)[rank]))
+            rows = [weights[f"{prefix}{name}.{field}"] for name in ("attn.to_out.0", "ff.net.2")]
+            if field == "weight":
+                expected = [qkv.T, fc1.T, *(w.chunk(size, dim=1)[rank].T for w in rows)]
+            else:
+                expected = [qkv.flatten(), fc1.flatten(), *(w.flatten() for w in rows)]
+            for layer, value in zip(layers, expected, strict=True):
+                torch.testing.assert_close(getattr(layer, field), value)
+        assert ptrs == [(layer.weight.data_ptr(), layer.weight_scale.data_ptr()) for layer in layers]
+
+    with pytest.raises(ValueError, match="Incomplete H3 trainer refit"):
+        with pipeline.trainer_weight_refit() as receive:
+            receive((name, t) for name, t in weights.items() if name != prefix + "attn.to_k.weight_scale")
+    drained = False
+    with pytest.raises(ValueError, match="has dtype"):
+        with pipeline.trainer_weight_refit() as receive:
+            receive([(prefix + "attn.to_q.weight", torch.zeros(8, 6, dtype=torch.bfloat16))])
+            receive(iter(weights.items()))  # A malformed bucket still lets the sender finish the stream.
+            drained = True
+    assert drained
+    with pipeline.trainer_weight_refit() as receive:
+        receive(iter(weights.items()))
+    torch.testing.assert_close(block.mlp.fc2.weight, weights[prefix + "ff.net.2.weight"].chunk(size, dim=1)[rank].T)
+
+
 def test_combined_component_policy_difference(pipelines):
     """NFT writes transformer; FlowGRPO redirects actor weights to transformers_ref."""
     nft, flow, _, _ = pipelines

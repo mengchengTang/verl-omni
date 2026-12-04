@@ -87,7 +87,8 @@ def test_merge_branch_streams_full_weights_without_peft_config(monkeypatch):
     collect.assert_not_called()  # merge mode bypasses the adapter path entirely
 
 
-def test_merged_weights_materialized_and_actor_restored(monkeypatch):
+@pytest.mark.parametrize("encode_rollout", [False, True])
+def test_merged_weights_materialized_and_actor_restored(monkeypatch, encode_rollout):
     pytest.importorskip("peft")
     from peft import LoraConfig, get_peft_model
 
@@ -128,13 +129,15 @@ def test_merged_weights_materialized_and_actor_restored(monkeypatch):
     # name cleaning (strips peft wrappers, drops lora_* keys) end to end.
 
     engine = _make_engine(peft_model, lora_config={"merge": True})
+    if encode_rollout:
+        engine.set_rollout_weight_quantizer(lambda items: ((name, w.to(torch.float16)) for name, w in items))
     params, peft_config = engine.get_per_tensor_param(base_sync_done=True)
     weights = dict(params)
 
     assert peft_config is None
     assert set(weights) == {"transformer.proj.weight"}
     expected = base_weight + (16 / 8) * (wrapped.lora_B["default"].weight @ wrapped.lora_A["default"].weight)
-    torch.testing.assert_close(weights["transformer.proj.weight"], expected)
+    torch.testing.assert_close(weights["transformer.proj.weight"], expected.half() if encode_rollout else expected)
     # The actor must come back unmerged once the stream is consumed.
     torch.testing.assert_close(wrapped.base_layer.weight, base_weight)
 

@@ -232,8 +232,12 @@ def test_naive_adapter_first_sync_sends_base_then_adapter(monkeypatch):
 
 
 def test_naive_merged_mode_sends_single_full_sync(monkeypatch):
-    worker = _run_naive_update(monkeypatch, _bare_worker(has_lora=True, merge=True, base_sync_done=False))
+    worker = _bare_worker(has_lora=True, merge=True, base_sync_done=False)
+    worker.config.rollout.free_cache_engine = True
+    worker.rollout.resume.side_effect = lambda tags: ew.get_torch_device().empty_cache.assert_called_once()
+    _run_naive_update(monkeypatch, worker)
 
+    worker.rollout.resume.assert_any_await(tags=["weights"])
     assert worker.actor.engine.get_per_tensor_param.call_count == 1
     worker.rollout.update_weights.assert_awaited_once()
     assert worker.rollout.update_weights.await_args.kwargs["base_sync_done"] is True

@@ -448,8 +448,26 @@ prometheus:
   # Whether to enable prometheus metrics
   enable: false
 
-# type of quantization in vllm-omni
-quantization: null
+# Configure the trainer-side export format for diffusion rollout weights.
+quantization:
+
+  # Instantiate the same config type as upstream verl.
+  _target_: verl.workers.config.RolloutQuantizationConfig
+
+  # Quantization preset for supported DiT linear weights. Leave null to use the recipe precision.
+  linear: null
+
+  # Reserved for verl routed-expert quantization.
+  moe: null
+
+  # Reserved for routed-expert activation quantization.
+  moe_activation: null
+
+  # Reserved for verl compressed-tensors layer exclusions.
+  ignore: []
+
+  # Reserved for a verl compressed-tensors quantization configuration.
+  config_file: null
 
 # MTP configuration, reuse model configuration
 mtp: ${oc.select:actor_rollout_ref.model.mtp, null}

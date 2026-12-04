@@ -1,6 +1,6 @@
 # Welcome to VeRL-Omni's documentation!
 
-Last updated: 11/28/2026
+Last updated: 12/04/2026
 
 [VeRL-Omni](https://github.com/verl-project/verl-omni) is a general RL training framework focused on multimodal generative models, built on top of [verl](https://github.com/verl-project/verl). It originated from the multi-modal generation RL effort in `verl`, and now has a dedicated home so it can evolve in a more focused way.
 
@@ -125,6 +125,13 @@ examples/dapo_trainer.md
 examples/stage_skip.md
 examples/qwen3_tts/grpo_trainer_qwen3_tts.md
 examples/minicpm_o/opd_trainer_minicpm_o.md
+```
+
+```{toctree}
+:maxdepth: 1
+:caption: Low Precision
+
+low_precision/diffusion_rollout.md
 ```
 
 ```{toctree}

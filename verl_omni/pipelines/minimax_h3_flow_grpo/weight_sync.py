@@ -14,6 +14,9 @@
 
 """FlowGRPO prompt, component-selection and LoRA-validation policies for H3."""
 
+import logging
+from collections.abc import Callable, Iterable, Iterator
+from contextlib import ExitStack, contextmanager
 from typing import Any
 
 import torch
@@ -27,6 +30,9 @@ from verl_omni.pipelines.minimax_h3_diffusion_nft.common import (
     map_lora_tensors,
 )
 from verl_omni.pipelines.rollout_request import prompt_ids_from_payload
+from verl_omni.workers.rollout.quantization import DIFFUSION_REFIT_PRESETS, NamedWeight
+
+logger = logging.getLogger(__name__)
 
 
 def _lora_target_suffix(target: str) -> str | None:
@@ -40,6 +46,55 @@ class MiniMaxH3WeightSyncMixin(MiniMaxH3WeightSyncBase):
         if getattr(self, "partition", None) == "combined" and hasattr(self, "transformers_ref"):
             return "transformers_ref"
         return "transformer"
+
+    @contextmanager
+    def trainer_weight_refit(self) -> Iterator[Callable[[Iterable[NamedWeight]], None]]:
+        """Stream one complete actor update into the native TP shards and kernel buffers."""
+        preset = DIFFUSION_REFIT_PRESETS[self.od_config.custom_pipeline_args["trainer_quantization"]]
+        pending = {"transformer." + name for name, _ in self.transformer.named_parameters()}
+        qkv_parts = {
+            f"transformer.{group}.{i}.attn.to_{part}.{field}"
+            for group, blocks in (
+                ("transformer_blocks", self.transformer.blocks),
+                ("token_refiner.refiner_blocks", self.transformer.token_refiner.blocks),
+            )
+            for i, block in enumerate(blocks)
+            for field, _ in block.attn.qkv_proj.named_parameters(recurse=False)
+            for part in ("q", "k", "v")
+        }
+        wire_dtypes = {name: p.dtype for name, p in self.transformer.blocks[0].attn.qkv_proj.named_parameters()}
+        failure: Exception | None = None
+        with ExitStack() as layouts:
+            for block in self.transformer.blocks:
+                for layer in (block.attn.qkv_proj, block.attn.out_proj, block.mlp.fc1, block.mlp.fc2):
+                    layouts.enter_context(preset.checkpoint_layout(layer))
+
+            def load_bucket(weights: Iterable[NamedWeight]) -> None:
+                nonlocal failure
+                if failure is not None:
+                    return
+                try:
+                    bucket = list(weights)
+                    for name, tensor in bucket:
+                        qkv_parts.discard(name)
+                        module, _, field = name.rpartition(".")
+                        if (
+                            self.quantized_rollout_weights.fullmatch(module + ".weight")
+                            and tensor.dtype != wire_dtypes[field]
+                        ):
+                            raise ValueError(f"{name} has dtype {tensor.dtype}, expected {wire_dtypes[field]}.")
+                    pending.difference_update(self.load_weights(bucket))
+                except Exception as error:
+                    # The IPC sender waits for every bucket ACK before it can retry a full update.
+                    failure = error.with_traceback(None)
+
+            yield load_bucket
+
+        if failure is not None:
+            raise failure
+        if pending or qkv_parts:
+            raise ValueError(f"Incomplete H3 trainer refit: {sorted(pending | qkv_parts)}")
+        logger.info("Installed full trainer refit for %d H3 blocks", len(self.transformer.blocks))
 
     def encode_prompt(self, prepared):
         """Encode Agent Loop IDs while letting vLLM-Omni build reference vision spans.

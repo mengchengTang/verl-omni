@@ -809,12 +809,13 @@ class MiniMaxH3WeightSyncBase:
             if "lora_" in inner:
                 continue
 
-            is_qkv = inner.endswith((".attn.to_q.weight", ".attn.to_k.weight", ".attn.to_v.weight"))
-            is_fc1 = inner.endswith(".ff.net.0.proj.weight")
-            if is_qkv or is_fc1:
+            module, _, field = inner.rpartition(".")
+            is_qkv = module.endswith((".attn.to_q", ".attn.to_k", ".attn.to_v"))
+            is_fc1 = module.endswith(".ff.net.0.proj")
+            if (is_qkv or is_fc1) and field in {"weight", "weight_scale"}:
                 if is_qkv:
-                    block, projection = inner.rsplit(".attn.to_", 1)
-                    target_name = f"{_diffusers_to_vllm_name(block)}.attn.qkv_proj.weight"
+                    block, projection = module.rsplit(".attn.to_", 1)
+                    target_name = f"{_diffusers_to_vllm_name(block)}.attn.qkv_proj.{field}"
                 else:
                     target_name = _diffusers_to_vllm_name(inner).replace(".ff.net.0.proj.", ".mlp.fc1.")
                 if target_component not in component_params:
@@ -833,7 +834,8 @@ class MiniMaxH3WeightSyncBase:
         needs_rope = self._h3_initialize_rope and not getattr(self, "_rope_inv_freq_loaded", False)
         if needs_rope:
             rope_len = self.transformer.arch.rope_inv_freq_len
-            inv_freq = 10000.0 ** (-(torch.arange(0, 2 * rope_len, 2, dtype=torch.float32) / (2 * rope_len)))
+            theta = getattr(self.transformer, "_rope_theta", 10000.0)
+            inv_freq = theta ** (-(torch.arange(0, 2 * rope_len, 2, dtype=torch.float32) / (2 * rope_len)))
             # Keep prefix groups contiguous for the native pipeline loader.
             insert_at = next(
                 (i for i, (name, _) in enumerate(translated) if not name.startswith("transformer.")), len(translated)

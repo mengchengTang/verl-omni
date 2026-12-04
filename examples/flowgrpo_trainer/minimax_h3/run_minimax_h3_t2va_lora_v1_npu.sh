@@ -83,8 +83,8 @@ apply_legacy_reward_overrides "$@"
 
 python3 -m verl_omni.trainer.main_diffusion_v1 \
     trainer.device=npu \
-    data.train_files=$train_path \
-    data.val_files=$test_path \
+    "data.train_files=$train_path" \
+    "data.val_files=$test_path" \
     data.train_batch_size=32 \
     data.val_max_samples=128 \
     data.max_prompt_length=1024 \
@@ -92,8 +92,8 @@ python3 -m verl_omni.trainer.main_diffusion_v1 \
     data.seed=42 \
     algorithm.adv_estimator=flow_grpo \
     algorithm.global_std=True \
-    actor_rollout_ref.model.path=$MODEL_PATH \
-    actor_rollout_ref.model.config_path=$ACTOR_CONFIG_PATH \
+    "actor_rollout_ref.model.path=$MODEL_PATH" \
+    "actor_rollout_ref.model.config_path=$ACTOR_CONFIG_PATH" \
     actor_rollout_ref.model.algorithm=flow_grpo \
     actor_rollout_ref.model.transformer_subfolder=transformer \
     actor_rollout_ref.model.attn_backend=_native_npu \
@@ -162,9 +162,9 @@ python3 -m verl_omni.trainer.main_diffusion_v1 \
     trainer.logger='["console","wandb"]' \
     trainer.project_name=flow_grpo_npu \
     trainer.experiment_name=minimax_h3_t2va_lora_v1_npu \
-    trainer.default_local_dir=$checkpoint_dir \
-    trainer.validation_data_dir=$output_dir/validation_data \
-    trainer.rollout_data_dir=$output_dir/rollout_data \
+    "trainer.default_local_dir=$checkpoint_dir" \
+    "trainer.validation_data_dir=$output_dir/validation_data" \
+    "trainer.rollout_data_dir=$output_dir/rollout_data" \
     trainer.rollout_data_save_freq=10 \
     trainer.log_val_generations=8 \
     trainer.video_fps=24 \

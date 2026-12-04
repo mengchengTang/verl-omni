@@ -129,6 +129,8 @@ class DiffusersFSDPEngine(LoRAAdapterMixin, BaseEngine, ABC):
     Supports model sharding, activation/optimizer offloading, LoRA, and sequence parallelism.
     """
 
+    _rollout_weight_quantizer: Callable | None = None
+
     def __init__(
         self,
         model_config: DiffusionModelConfig,
@@ -854,7 +856,7 @@ class DiffusersFSDPEngine(LoRAAdapterMixin, BaseEngine, ABC):
             log_gpu_memory_usage("After offload_fsdp_model_to_cpu", logger=logger)
 
         # "transformer." prefix keeps the names compatible with the rollout engine.
-        return export_lora_for_sync(
+        weights, peft_config = export_lora_for_sync(
             self.module,
             model_config=self.model_config,
             base_sync_done=base_sync_done,
@@ -865,6 +867,15 @@ class DiffusersFSDPEngine(LoRAAdapterMixin, BaseEngine, ABC):
             adapter_context=lambda: self.use_adapter(adapter_name) if adapter_name is not None else nullcontext(),
             offload_fn=_offload_to_cpu,
         )
+        if self._rollout_weight_quantizer is not None:
+            if peft_config is not None:
+                raise ValueError("Quantized diffusion refit requires full weights or model.lora.merge=True.")
+            weights = self._rollout_weight_quantizer(weights)
+        return weights, peft_config
+
+    def set_rollout_weight_quantizer(self, quantizer: Callable) -> None:
+        """Encode full or merged weights when exporting them for rollout refits."""
+        self._rollout_weight_quantizer = quantizer
 
     def _prepare_timestep_staging(self, data: TensorDict, timesteps_key: str) -> tuple[dict[str, int], list[str]]:
         """Validate CPU inputs and describe the Qwen-Image fields consumed by each step."""
@@ -942,6 +953,8 @@ class DiffusersFSDPEngine(LoRAAdapterMixin, BaseEngine, ABC):
         the cast rule matches too (DTensors bf16, plain tensors native) so the
         pinned diff base is bit-identical to the seed sync's full export.
         """
+        if self._rollout_weight_quantizer is not None:
+            raise NotImplementedError("Quantized diffusion refits require a full-weight checkpoint transport.")
         peft_model = getattr(self.module, "_fsdp_wrapped_module", self.module)
         if hasattr(peft_model, "peft_config"):
             raise NotImplementedError(

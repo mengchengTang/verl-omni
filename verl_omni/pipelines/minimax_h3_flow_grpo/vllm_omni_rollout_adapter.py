@@ -17,12 +17,17 @@
 from __future__ import annotations
 
 import math
+import re
 from collections.abc import Sequence
+from contextlib import nullcontext
 from typing import Any
 
 import torch
 import torch.nn.functional as F
+from vllm.model_executor.layers.linear import UnquantizedLinearMethod
+from vllm.model_executor.layers.quantization.base_config import QuantizationConfig, QuantizeMethodBase
 from vllm_omni.diffusion.data import DiffusionOutput, OmniDiffusionConfig
+from vllm_omni.diffusion.distributed.utils import get_local_device
 from vllm_omni.diffusion.models.minimax_h3 import MiniMaxH3Pipeline
 from vllm_omni.diffusion.models.minimax_h3.condition_noise import (
     minimax_h3_audio_cond_noise_aug_rows,
@@ -33,6 +38,7 @@ from vllm_omni.diffusion.models.minimax_h3.denoise_loop import (
     MINIMAX_H3_IMGVID_COND_TIMESTEP,
     MiniMaxH3DenoiseBranch,
 )
+from vllm_omni.diffusion.models.minimax_h3.minimax_h3_transformer import MiniMaxH3DiTModel
 from vllm_omni.diffusion.models.minimax_h3.packed_sequence import (
     minimax_h3_packed_sequence,
     minimax_h3_packed_sequence_ref2va_blocks,
@@ -43,6 +49,7 @@ from vllm_omni.diffusion.models.minimax_h3.packed_tokens import (
 )
 from vllm_omni.diffusion.request import OmniDiffusionRequest
 from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch
+from vllm_omni.quantization.component_config import ComponentQuantizationConfig
 
 from verl_omni.pipelines.diffusion_rollout_output import (
     contains_meta_tensor,
@@ -80,6 +87,32 @@ def _pad_first_dim(value: torch.Tensor, target: int) -> torch.Tensor:
     return F.pad(value, (0, 0) * (value.ndim - 1) + (0, target - value.shape[0]))
 
 
+class _H3BlockProjections(ComponentQuantizationConfig):
+    """Quantize the native fused projections represented in the H3 actor export."""
+
+    def get_quant_method(self, layer: torch.nn.Module, prefix: str) -> QuantizeMethodBase | None:
+        if re.fullmatch(r"blocks\.\d+\.(attn\.(qkv_proj|out_proj)|mlp\.fc[12])", prefix):
+            return super().get_quant_method(layer, prefix)
+        return UnquantizedLinearMethod()
+
+
+class _H3RolloutDiT(MiniMaxH3DiTModel):
+    """Allocate trainer-owned parameters directly into the worker device pool."""
+
+    def __init__(self, od_config: OmniDiffusionConfig, quant_config: QuantizationConfig | None = None, **kwargs: Any):
+        refit = (od_config.custom_pipeline_args or {}).get("trainer_quantization")
+        if refit:
+            quant_config = _H3BlockProjections({}, default_config=quant_config)
+            kwargs["diffusers_weights"] = False  # The actor adapter translates HF names to native names.
+        with get_local_device() if refit else nullcontext():
+            super().__init__(od_config, quant_config=quant_config, **kwargs)
+        if refit:
+            with torch.no_grad():
+                for param in self.parameters():
+                    param.zero_()
+                    param.is_checkpoint_optional = True
+
+
 @VllmOmniPipelineBase.register("MiniMaxH3Pipeline", algorithm="flow_grpo")
 class MiniMaxH3PipelineWithLogProb(MiniMaxH3WeightSyncMixin, MiniMaxH3Pipeline):
     """Adapt ``MiniMaxH3Pipeline`` for single-request T2VA, FL2VA, and Ref2VA FlowGRPO.
@@ -95,6 +128,10 @@ class MiniMaxH3PipelineWithLogProb(MiniMaxH3WeightSyncMixin, MiniMaxH3Pipeline):
     """
 
     supports_request_batch = False
+    _transformer_cls = _H3RolloutDiT
+    quantized_rollout_weights = re.compile(
+        r"transformer\.transformer_blocks\.\d+\.(attn\.(to_[qkv]|to_out\.0)|ff\.net\.(0\.proj|2))\.weight"
+    )
 
     diffusion_io_spec = DiffusionIOSpec(
         artifacts={
@@ -109,6 +146,11 @@ class MiniMaxH3PipelineWithLogProb(MiniMaxH3WeightSyncMixin, MiniMaxH3Pipeline):
         validate_h3_parallel_config(od_config.parallel_config)
         self._reference_image_short_edge = validate_ref2va_reference_image_short_edge()
         super().__init__(od_config=od_config, prefix=prefix)
+        if (od_config.custom_pipeline_args or {}).get("trainer_quantization"):
+            if self._h3_weight_component_name() != "transformer" or hasattr(self, "transformers_ref"):
+                raise ValueError("H3 trainer-side refits require a single trainable DiT.")
+            self.weights_sources = [source for source in self.weights_sources if source.prefix != "transformer."]
+            self._h3_initialize_rope = True
         self.install_h3_lora_layout()
         self._flow_grpo_noise_level = 0.8
         self._flow_grpo_sde_type = "cps"

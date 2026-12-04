@@ -1,6 +1,6 @@
 # MiniMax H3 Image FlowGRPO
 
-Last updated: 11/18/2026.
+Last updated: 12/04/2026.
 
 Text-to-image LoRA training using the released six-step PDD grid. The actor uses
 Diffusers' native `MiniMaxH3ImageTransformer2DModel`; rollout uses vLLM-Omni's
@@ -54,10 +54,29 @@ Set `DEVICE=npu` after configuring the vendor runtime to select native NPU atten
 ## Validation and scope
 
 CPU tests cover native PDD-head replay and gradients, LoRA lifecycle/export,
-trajectory transport, and the release sigma grid. Real accelerator actor/rollout
-log-probability alignment and end-to-end training remain to be validated for this
-unpatched implementation. No training-quality or convergence claim is made.
+trajectory transport, and the release sigma grid. The Ascend INT8 recipe below completed two training steps with the vLLM-Omni loader fix and a JPEG scorer that accepts the metadata from the visual reward manager.
+Actor/rollout log-probability alignment and training convergence need separate evaluation.
 
 This recipe includes FlowGRPO only. It derives image integration details from
 the earlier [H3 Image work](https://github.com/verl-project/verl-omni/pull/890),
 while reusing the H3 support already on main; no checkout of that PR is needed.
+
+## Ascend INT8 rollout
+
+Compare BF16 and INT8 rollout with the same BF16 LoRA actor. The Ascend wrapper uses four NPUs and two TP2 replicas. Each training step generates two 512 × 512 images per prompt for two prompts using six PDD steps and two CPS transitions. The CPU JPEG-compressibility scorer supplies the reward.
+This image recipe selects native engine-side INT8 quantization and synchronizes the unmerged adapter. Its Ascend run used the [online INT8 loader patch](../minimax_h3/vllm_omni_lazy_int8_loader.patch) on the pinned vLLM-Omni checkout. The [shared guide](../../../docs/low_precision/diffusion_rollout.md) describes trainer-side quantization for H3 audio/video.
+
+```bash
+export MODEL_PATH=/models/MiniMax-H3-Image
+export ACTOR_PATH="$MODEL_PATH/transformer_diffusers"
+export TRAIN_FILES=/data/image_prompts/train.parquet
+export VAL_FILES=/data/image_prompts/test.parquet
+recipe=examples/flowgrpo_trainer/minimax_h3_image/run_minimax_h3_image_int8_rollout_v1_npu.sh
+(
+set -e
+for precision in bf16 int8; do
+    ROLLOUT_PRECISION="$precision" TOTAL_TRAINING_STEPS=2 \
+        OUTPUT_DIR="$PWD/outputs/h3-image-$precision" bash "$recipe"
+done
+)
+```

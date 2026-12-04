@@ -40,6 +40,7 @@ from verl_omni.pipelines.rollout_media import (
 from verl_omni.pipelines.rollout_request import OmniRolloutRequest, _alias_values_match
 from verl_omni.utils.config import coerce_expert_parallel_size
 from verl_omni.workers.config import DiffusionModelConfig, DiffusionRolloutConfig
+from verl_omni.workers.rollout.quantization import DIFFUSION_ONLINE_PRESETS, DIFFUSION_REFIT_PRESETS
 from verl_omni.workers.rollout.replica import DiffusionOutput
 from verl_omni.workers.rollout.vllm_rollout.vllm_omni_strategy_base import OmniStrategyBase
 
@@ -261,6 +262,45 @@ class DiffusionStrategy(OmniStrategyBase):
             "or stage_overrides)."
         )
 
+    def _configure_rollout_quantization(self, engine_args: dict[str, Any]) -> None:
+        """Configure trainer-exported or engine-loaded component weights."""
+        quantization = getattr(self.server.config, "quantization", None)
+        if quantization is None:
+            return
+        if quantization.moe or quantization.moe_activation or quantization.ignore or quantization.config_file:
+            raise ValueError("Diffusion rollout supports only rollout.quantization.linear.")
+        if quantization.linear is None:
+            return
+
+        if "dummy" in self.server.config.load_format:
+            if self.server.lora_as_adapter:
+                raise ValueError("Trainer-side quantized refits require full weights or merged LoRA.")
+            preset = DIFFUSION_REFIT_PRESETS.get(quantization.linear)
+            if preset is None:
+                raise ValueError(f"No trainer-side diffusion refit for {quantization.linear!r}.")
+            pipeline_cls = VllmOmniPipelineBase.get_class(
+                architecture=self.server.model_config.architecture, algorithm=self.server.model_config.algorithm
+            )
+            if not hasattr(pipeline_cls, "quantized_rollout_weights"):
+                raise ValueError(
+                    f"The rollout pipeline has no trainer-side weight mapping for {quantization.linear!r}."
+                )
+            transformer = preset.engine_config
+            engine_args["custom_pipeline_args"]["trainer_quantization"] = quantization.linear
+        else:
+            if quantization.linear not in DIFFUSION_ONLINE_PRESETS:
+                raise ValueError(f"Unsupported engine-side diffusion quantization {quantization.linear!r}.")
+            if not self.server.lora_as_adapter:
+                raise ValueError("Engine-side quantization requires unmerged LoRA and a real base checkpoint.")
+            transformer = DIFFUSION_ONLINE_PRESETS[quantization.linear]
+        native_options = {"diffusion_quantization_config", "quantization_config", "quantization"}
+        stage_overrides = (engine_args.get("stage_overrides") or {}).values()
+        if any(engine_args.get(key) is not None for key in native_options) or any(
+            native_options.intersection(stage) for stage in stage_overrides
+        ):
+            raise ValueError("Configure rollout.quantization.linear or native engine quantization, not both.")
+        engine_args["diffusion_quantization_config"] = {"transformer": dict(transformer)}
+
     def prepare_engine_args(self, engine_args: dict[str, Any], args: Namespace) -> None:
         config = self.server.config
         parallel_config = engine_args.get("parallel_config")
@@ -370,6 +410,7 @@ class DiffusionStrategy(OmniStrategyBase):
                 )
                 engine_args["max_num_seqs"] = 1
 
+        self._configure_rollout_quantization(engine_args)
         engine_args["enable_prompt_embed_cache"] = self.server.config.enable_prompt_embed_cache
         engine_args["prompt_embed_cache_size"] = self.server.config.prompt_embed_cache_size
 

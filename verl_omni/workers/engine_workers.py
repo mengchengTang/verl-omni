@@ -950,6 +950,15 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
         self.lora_settings: LoRASettings = resolve_lora_config(model_config)
         self._zmq_update_seq = 0
 
+        if isinstance(model_config, DiffusionModelConfig) and self._is_actor:
+            from verl_omni.workers.rollout.quantization import build_diffusion_rollout_weight_quantizer
+
+            quantizer = build_diffusion_rollout_weight_quantizer(self.config.rollout, model_config)
+            if quantizer is not None:
+                if not hasattr(self.actor.engine, "set_rollout_weight_quantizer"):
+                    raise NotImplementedError(f"{type(self.actor.engine).__name__} cannot quantize rollout weights.")
+                self.actor.engine.set_rollout_weight_quantizer(quantizer)
+
     @register(dispatch_mode=make_nd_compute_dataproto_dispatch_fn(mesh_name="ref"))
     @DistProfiler.annotate(color="olive", role="infer_ref_batch")
     @_with_materialized_trajectory
@@ -1257,6 +1266,7 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
         #    the existing overlap for all other paths.
         resume_weights_task = None
         if self.config.rollout.free_cache_engine and not release_actor_before_resume:
+            get_torch_device().empty_cache()
             resume_weights_task = asyncio.create_task(
                 _timed_await("resume_weights", timings, self.rollout.resume(tags=["weights"]))
             )

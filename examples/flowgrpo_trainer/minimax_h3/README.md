@@ -1,6 +1,6 @@
 # MiniMax H3 T2VA, FL2VA, and Ref2VA FlowGRPO
 
-Last updated: 11/27/2026
+Last updated: 12/04/2026
 
 These recipes train `MiniMaxAI/MiniMax-H3` LoRA adapters with FlowGRPO for
 text-to-audio-video (T2VA), first-frame image-to-audio-video (FL2VA), and
@@ -438,3 +438,26 @@ Extra Hydra overrides may be appended to either launcher command.
   rollout replay currently use the standard H3 video/audio schedules.
 - CLAP and ImageBind are required by the provided launchers; change the reward
   configuration explicitly if either reward is unavailable.
+
+## Ascend INT8 rollout
+
+Compare BF16 and INT8 rollout with the same BF16 LoRA actor. The Ascend wrapper uses four NPUs, TP4 and one rollout replica. Each training step samples two outputs per prompt for two prompts. ImageBind releases its device memory after scoring so the colocated rollout can wake for the next update. The engine loads the modeling code shipped with the official video and audio VAE checkpoint.
+The trainer merges LoRA for each rollout update. In INT8 mode it sends quantized weights and scales to the inference workers. See the [low-precision diffusion rollout guide](../../../docs/low_precision/diffusion_rollout.md) for the startup and synchronization contract.
+
+H3 T2VA combines audio and video CPS scores averaged over latent dimensions. A score difference helps diagnose policy drift. Computing an exact Gaussian transition-density ratio also requires the variance and dimensionality.
+
+```bash
+export MODEL_PATH=/models/MiniMax-H3/FL2VA
+export ACTOR_CONFIG_PATH=/models/MiniMax-H3/transformer
+export DATA_DIR=/data/vid_prompt/verl_omni
+export CLAP_MODEL_PATH=/models/larger_clap_general
+export IMAGEBIND_MODEL_PATH=/models/imagebind_huge.pth
+recipe=examples/flowgrpo_trainer/minimax_h3/run_minimax_h3_t2va_int8_rollout_v1_npu.sh
+(
+set -e
+for precision in bf16 int8; do
+    ROLLOUT_PRECISION="$precision" TOTAL_TRAINING_STEPS=2 \
+        OUTPUT_DIR="$PWD/outputs/h3-t2va-$precision" bash "$recipe"
+done
+)
+```
